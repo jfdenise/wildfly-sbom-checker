@@ -10,13 +10,15 @@ import org.cyclonedx.model.Evidence;
 import org.cyclonedx.model.component.evidence.Identity;
 import org.cyclonedx.model.component.evidence.Method;
 import org.cyclonedx.model.component.evidence.Occurrence;
+import org.cyclonedx.exception.ParseException;
 import org.cyclonedx.parsers.JsonParser;
 import org.wildfly.sbom.manifest.ManifestReader;
 import org.wildfly.sbom.scanner.InstalledArtifact;
 import org.wildfly.sbom.scanner.InstallationScanner;
+import org.wildfly.sbom.structure.SbomStructureChecker;
 
-import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.zip.GZIPInputStream;
 
 /**
  * Entry point for the WildFly SBOM checker.
@@ -65,14 +68,15 @@ public class SbomChecker {
         System.out.println("Installation root : " + installRoot);
 
         // ---- 1. Parse the SBOM ----------------------------------------
-        File sbomFile = installRoot.resolve("sbom.cdx.json").toFile();
-        if (!sbomFile.exists()) {
-            System.out.println("No sbom.cdx.json found in " + installRoot + " — skipping.");
+        Path sbomFile = findSbom(installRoot);
+        if (sbomFile == null) {
+            System.out.println("No " + SBOM_FILE_NAME + " or " + SBOM_FILE_NAME + ".gz found in "
+                    + installRoot + " — skipping.");
             return;
         }
 
-        long sbomSizeKb = sbomFile.length() / 1024;
-        Bom bom = new JsonParser().parse(sbomFile);
+        long sbomSizeKb = Files.size(sbomFile) / 1024;
+        Bom bom = parseSbom(sbomFile);
         System.out.println("SBOM format       : " + bom.getBomFormat()
                 + " " + bom.getSpecVersion()
                 + "  (" + sbomSizeKb + " KB)");
@@ -84,6 +88,7 @@ public class SbomChecker {
 
         // Collect all maven components from the SBOM (flatten the two-level tree)
         // pkg:npm sub-components (e.g. HAL console JS deps) are counted separately but excluded from all checks.
+        markNestedAsShaded(bom.getComponents());
         List<Component> mavenComponents = collectMavenComponents(bom.getComponents());
         long npmComponents = countByPurlScheme(bom.getComponents(), "pkg:npm/");
 
@@ -134,6 +139,11 @@ public class SbomChecker {
         CheckResult diskVsSbom                      = checkDiskVsSbom(installedJars, mavenComponents);
         ShadedResult shadedResult                   = collectShadedArtifacts(mavenComponents, diskFileNames, parentIndex, manifest);
 
+        CheckResult graph     = new CheckResult(SbomStructureChecker.checkGraph(bom));
+        CheckResult placement = new CheckResult(SbomStructureChecker.checkPlacement(bom));
+        CheckResult cpe       = new CheckResult(SbomStructureChecker.checkCpe(bom));
+        CheckResult tooling   = new CheckResult(SbomStructureChecker.checkToolingAbsent(bom));
+
         printResult("CHECK 1 — SBOM components present on disk", sbomVsDisk);
         printResult("CHECK 2 — Disk JARs declared in SBOM", diskVsSbom);
         if (hasManifest) {
@@ -147,12 +157,18 @@ public class SbomChecker {
             printSkipped("CHECK 3 — SBOM versions match manifest.yaml",
                     "no .installation/manifest.yaml found in this installation");
         }
+        printFrameworks(bom);
+        printResult("CHECK 4 — Dependency graph references known components", graph);
+        printResult("CHECK 5 — Components are direct dependencies or provided by one framework", placement);
+        printResult("CHECK 6 — CPE of the product and of the frameworks", cpe);
+        printResult("CHECK 7 — Provisioning tooling is not an SBOM component", tooling);
         if (verbose) {
             printShadedInfo("INFO — Parent JARs containing shaded dependencies not tracked by manifest",
                     shadedResult.grouped());
         }
 
-        boolean allOk = sbomVsDisk.passed() && diskVsSbom.passed();
+        boolean allOk = sbomVsDisk.passed() && diskVsSbom.passed()
+                && graph.passed() && placement.passed() && cpe.passed() && tooling.passed();
         System.out.println();
         System.out.println(allOk ? "RESULT: ALL CHECKS PASSED" : "RESULT: SOME CHECKS FAILED");
         if (!verbose) {
@@ -164,6 +180,31 @@ public class SbomChecker {
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
+
+    static final String SBOM_FILE_NAME = "sbom.cdx.json";
+
+    /**
+     * Locates the SBOM of the installation. The provisioning plugin compresses it by default, in which case
+     * the file is {@code sbom.cdx.json.gz} and the uncompressed file is removed.
+     *
+     * @return the SBOM file, or {@code null} if there is none
+     */
+    static Path findSbom(Path installRoot) {
+        Path plain = installRoot.resolve(SBOM_FILE_NAME);
+        if (Files.isRegularFile(plain)) {
+            return plain;
+        }
+        Path gz = installRoot.resolve(SBOM_FILE_NAME + ".gz");
+        return Files.isRegularFile(gz) ? gz : null;
+    }
+
+    static Bom parseSbom(Path sbomFile) throws IOException, ParseException {
+        try (InputStream in = sbomFile.getFileName().toString().endsWith(".gz")
+                ? new GZIPInputStream(Files.newInputStream(sbomFile))
+                : Files.newInputStream(sbomFile)) {
+            return new JsonParser().parse(in);
+        }
+    }
 
     /**
      * Maven artifacts that are installed under a fixed, unversioned filename.
@@ -191,18 +232,53 @@ public class SbomChecker {
 
     /**
      * Recursively collects all maven-coordinate components from the SBOM
-     * component tree.
+     * component tree. Frameworks are not installed artifacts (they only group the
+     * components they provide) and are skipped, even when they have a maven purl.
      */
     static List<Component> collectMavenComponents(List<Component> components) {
         if (components == null) return Collections.emptyList();
         List<Component> result = new ArrayList<>();
         for (Component c : components) {
-            if (c.getPurl() != null && c.getPurl().startsWith("pkg:maven/")) {
+            if (!SbomStructureChecker.isFramework(c)
+                    && c.getPurl() != null && c.getPurl().startsWith("pkg:maven/")) {
                 result.add(c);
             }
             result.addAll(collectMavenComponents(c.getComponents()));
         }
         return result;
+    }
+
+    /**
+     * Components nested in another component (e.g. the content of a shaded jar) that have no
+     * occurrence are not installed as standalone files. Tag them as shaded by giving them the
+     * {@code manifest-analysis} identity evidence, so that {@link #componentKind(Component)}
+     * classifies them as {@link ComponentKind#POM_DERIVED}.
+     */
+    static void markNestedAsShaded(List<Component> components) {
+        markNestedAsShaded(components, false);
+    }
+
+    private static void markNestedAsShaded(List<Component> components, boolean nested) {
+        if (components == null) return;
+        for (Component c : components) {
+            if (nested && !hasOccurrences(c) && !isPomDerived(c)) {
+                Method m = new Method();
+                m.setTechnique(Method.Technique.MANIFEST_ANALYSIS);
+                Identity id = new Identity();
+                id.setField(Identity.Field.PURL);
+                id.setMethods(List.of(m));
+                Evidence ev = c.getEvidence() == null ? new Evidence() : c.getEvidence();
+                ev.setIdentities(List.of(id));
+                c.setEvidence(ev);
+            }
+            markNestedAsShaded(c.getComponents(), true);
+        }
+    }
+
+    private static boolean hasOccurrences(Component c) {
+        return c.getEvidence() != null
+                && c.getEvidence().getOccurrences() != null
+                && !c.getEvidence().getOccurrences().isEmpty();
     }
 
     /** Recursively counts all components whose purl starts with the given scheme. */
@@ -405,19 +481,23 @@ public class SbomChecker {
             return allLib ? ComponentKind.NATIVE_LIB : ComponentKind.REGULAR_JAR;
         }
 
-        List<Identity> identities = ev.getIdentities();
-        if (identities != null && !identities.isEmpty()) {
-            boolean allPomDerived = identities.stream().allMatch(id -> {
-                List<Method> methods = id.getMethods();
-                if (methods == null || methods.isEmpty()) return false;
-                return methods.stream().allMatch(m ->
-                        m.getTechnique() == Method.Technique.MANIFEST_ANALYSIS
-                        && "maven-pom-analysis".equals(m.getValue()));
-            });
-            if (allPomDerived) return ComponentKind.POM_DERIVED;
-        }
+        return isPomDerived(c) ? ComponentKind.POM_DERIVED : ComponentKind.REGULAR_JAR;
+    }
 
-        return ComponentKind.REGULAR_JAR;
+    /**
+     * Only {@code manifest-analysis} identity evidence. The method value is not significant: older plugin
+     * versions set it to {@code maven-pom-analysis}, newer ones do not set it.
+     */
+    private static boolean isPomDerived(Component c) {
+        Evidence ev = c.getEvidence();
+        if (ev == null) return false;
+        List<Identity> identities = ev.getIdentities();
+        if (identities == null || identities.isEmpty()) return false;
+        return identities.stream().allMatch(id -> {
+            List<Method> methods = id.getMethods();
+            if (methods == null || methods.isEmpty()) return false;
+            return methods.stream().allMatch(m -> m.getTechnique() == Method.Technique.MANIFEST_ANALYSIS);
+        });
     }
 
     /**
@@ -558,6 +638,7 @@ public class SbomChecker {
     private static void printSbomBreakdown(List<Component> topLevel, List<Component> allMaven, long npm) {
         // Collect pkg:generic top-level wrappers (not in allMaven, which filters for pkg:maven only)
         List<String> genericTopNames = topLevel == null ? Collections.emptyList() : topLevel.stream()
+                .filter(c -> !SbomStructureChecker.isFramework(c))
                 .filter(c -> c.getPurl() != null && c.getPurl().startsWith("pkg:generic/"))
                 .map(Component::getName)
                 .sorted()
@@ -594,6 +675,29 @@ public class SbomChecker {
             System.out.printf("│    npm (JS/front-end, not checked)      : %4d  (bundled inside hal-console resources JAR)%n", npm);
         }
         System.out.printf("│    Installable JARs                     : %4d  (expected on disk)%n", installable);
+        System.out.println();
+    }
+
+    /**
+     * Prints the frameworks of the SBOM, with their CPE and the number of components they provide.
+     */
+    private static void printFrameworks(Bom bom) {
+        List<Component> frameworks = SbomStructureChecker.frameworks(bom);
+        System.out.println("┌─ Frameworks");
+        if (frameworks.isEmpty()) {
+            System.out.println("│  (none)");
+        } else {
+            Map<String, Integer> provided = new java.util.HashMap<>();
+            if (bom.getDependencies() != null) {
+                bom.getDependencies().forEach(d -> provided.put(d.getRef(),
+                        d.getProvides() == null ? 0 : d.getProvides().size()));
+            }
+            for (Component fw : frameworks) {
+                System.out.println("│  " + fw.getName() + "  provides " + provided.getOrDefault(fw.getBomRef(), 0)
+                        + " component(s)  cpe=" + (fw.getCpe() == null ? "none" : fw.getCpe())
+                        + "  " + fw.getPurl());
+            }
+        }
         System.out.println();
     }
 
